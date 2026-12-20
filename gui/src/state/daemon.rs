@@ -8,7 +8,7 @@ use asusdisplay::{
     schedule::{ScheduleConfig, ScheduleEntry}, updater::UpdateInfo, zenscreen::ZenScreenConfig,
 };
 use gpui::{ClipboardItem, Context};
-use crate::state::{page::{Page, PageScope, compute_visible_mask}, settings::{self, GuiSettings}};
+use crate::state::{page::{Page, PageScope, compute_visible_mask}, settings::{self, GuiSettings}, undo::{self, Baseline}};
 use crate::system::{autostart, gamepad::GamepadManager, hotkeys::HotkeyManager, ipc, overlays::{MultiFrameHookManager, TargetModeManager, flash_monitor_numbers}, tray::{SystemTrayHandle, TrayAction, TrayStateSnapshot}};
 use crate::theme::{self, i18n::UiLanguage};
 use crate::worker::{ConfigCmd, FeatureState, LightBarCmd, LightBarSnapshot, LockReason, MonitorCmd, MonitorInfo, ProfileCmd, UpdateCmd, WorkerCommand, WorkerEvent, WorkerHandle};
@@ -45,6 +45,8 @@ pub struct DaemonState {
     pub autostart: bool, pub update_info: Option<UpdateInfo>, pub update_checking: bool,
     pub update_applying: Option<String>, pub update_dismissed: Option<String>, visible_pages_mask: u16,
     pending_writes: HashMap<(usize, &'static str), Instant>, reloading_mode: HashSet<usize>, next_id_seq: u64,
+    /// Undo baselines keyed by monitor id (survives rediscovery reordering).
+    baselines: HashMap<String, Baseline>, pub quit_prompt: bool, quitting: bool,
 }
 
 impl DaemonState {
@@ -65,6 +67,7 @@ impl DaemonState {
             comparing: HashMap::new(), requested_page: initial_page, toast: None, toast_seq: 0,
             autostart: autostart::is_autostart_enabled(), update_info: None, update_checking: false, update_applying: None,
             update_dismissed: None, visible_pages_mask: 0, pending_writes: HashMap::new(), reloading_mode: HashSet::new(), next_id_seq: 1,
+            baselines: HashMap::new(), quit_prompt: false, quitting: false,
         };
         s.recompute_visible_pages(); s
     }
@@ -113,24 +116,96 @@ impl DaemonState {
                 self.mark_pending(index, key, cx); self.worker.monitor(MonitorCmd::Write { index, key, input: target.to_string(), force });
             }
         } else {
-            let (index, proart) = (self.active, self.monitors.get(self.active).is_some_and(|m| m.product_line == ProductLine::ProArt));
-            if let Some(mf) = self.features.get_mut(&index) {
-                if let Some(f) = mf.get_mut(key) {
-                    match f.kind {
-                        Kind::Continuous => { if let Ok(v) = input.parse() { f.set_current(v); } }
-                        Kind::Toggle => f.on = input == "on",
-                        Kind::Enum => { f.selected = Some(input.clone()); if let Some(c) = f.choices.iter().find(|c| c.name == input) { f.text = c.label.to_string(); } }
-                        _ => {}
-                    }
-                }
-                if key == "color-temp" && !proart {
-                    let user = input.eq_ignore_ascii_case("user");
-                    for g in ["red", "green", "blue"] { if let Some(f) = mf.get_mut(g) { if !user { f.lock_reason = Some(LockReason::ColorTempNotUser); } else if matches!(f.lock_reason, Some(LockReason::ColorTempNotUser)) { f.lock_reason = None; } } }
-                }
-            }
-            self.mark_pending(index, key, cx); self.worker.monitor(MonitorCmd::Write { index, key, input, force });
+            self.write_on(self.active, key, input, force, cx);
         }
         self.sync_tray(); cx.notify();
+    }
+
+    /// Writes one setting on one monitor, updating the GUI optimistically (no brightness sync).
+    fn write_on(&mut self, index: usize, key: &'static str, input: String, force: bool, cx: &mut Context<Self>) {
+        let proart = self.monitors.get(index).is_some_and(|m| m.product_line == ProductLine::ProArt);
+        if let Some(mf) = self.features.get_mut(&index) {
+            if let Some(f) = mf.get_mut(key) {
+                match f.kind {
+                    Kind::Continuous => { if let Ok(v) = input.parse() { f.set_current(v); } }
+                    Kind::Toggle => f.on = input == "on",
+                    Kind::Enum => { f.selected = Some(input.clone()); if let Some(c) = f.choices.iter().find(|c| c.name == input) { f.text = c.label.to_string(); } }
+                    _ => {}
+                }
+            }
+            if key == "color-temp" && !proart {
+                let user = input.eq_ignore_ascii_case("user");
+                for g in ["red", "green", "blue"] { if let Some(f) = mf.get_mut(g) { if !user { f.lock_reason = Some(LockReason::ColorTempNotUser); } else if matches!(f.lock_reason, Some(LockReason::ColorTempNotUser)) { f.lock_reason = None; } } }
+            }
+        }
+        self.mark_pending(index, key, cx); self.worker.monitor(MonitorCmd::Write { index, key, input, force });
+    }
+
+    // ---- Unsaved changes (undo) ----
+
+    fn monitor_id(&self, index: usize) -> Option<&str> { self.monitors.get(index).map(|m| m.id.as_str()) }
+
+    /// Unsaved changes on monitor `index`, in safe revert order. Empty while Compare is previewing the baseline.
+    pub fn unsaved_keys(&self, index: usize) -> Vec<&'static str> {
+        if self.comparing.get(&index).copied().unwrap_or(false) { return Vec::new(); }
+        match (self.features.get(&index), self.monitor_id(index).and_then(|id| self.baselines.get(id))) {
+            (Some(mf), Some(base)) => undo::changed_keys(&mf.list, base),
+            _ => Vec::new(),
+        }
+    }
+    pub fn unsaved_total(&self) -> usize { (0..self.monitors.len()).map(|i| self.unsaved_keys(i).len()).sum() }
+
+    /// The baseline display text for an unsaved setting on the active monitor (`None` when unchanged).
+    pub fn unsaved_was(&self, key: &str) -> Option<&str> {
+        if self.comparing.get(&self.active).copied().unwrap_or(false) { return None; }
+        let (f, b) = (self.feature(key)?, self.baselines.get(self.monitor_id(self.active)?)?.get(key)?);
+        undo::is_changed(f, b).then_some(b.text.as_str())
+    }
+
+    pub fn revert_setting(&mut self, index: usize, key: &'static str, cx: &mut Context<Self>) {
+        let Some(input) = self.monitor_id(index).and_then(|id| self.baselines.get(id)).and_then(|b| b.get(key)).map(undo::revert_input) else { return };
+        self.write_on(index, key, input, false, cx); self.sync_tray(); cx.notify();
+    }
+
+    pub fn revert_all(&mut self, index: usize, cx: &mut Context<Self>) {
+        let keys = self.unsaved_keys(index);
+        for key in keys { self.revert_setting(index, key, cx); }
+    }
+
+    /// Accepts the current settings of monitor `index` as the new baseline (also Compare's saved baseline).
+    pub fn keep_changes(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let (Some(id), Some(mf)) = (self.monitor_id(index).map(str::to_owned), self.features.get(&index)) { self.baselines.insert(id, undo::capture(&mf.list)); }
+        self.worker.monitor(MonitorCmd::CommitCompareBaseline { index }); cx.notify();
+    }
+
+    fn accept_baseline(&mut self, index: usize, keys: Option<Vec<&'static str>>) {
+        let Some(id) = self.monitor_id(index).map(str::to_owned) else { return };
+        let Some(mf) = self.features.get(&index) else { return };
+        let base = self.baselines.entry(id).or_default();
+        match keys {
+            None => *base = undo::capture(&mf.list),
+            Some(keys) => for k in keys { match mf.get(k).and_then(undo::base_of) { Some(b) => { base.insert(k, b); } None => { base.remove(k); } } },
+        }
+    }
+
+    /// Quit requested from the tray or Settings: `true` = nothing unsaved, quit now; otherwise the Quit prompt is shown.
+    pub fn request_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.unsaved_total() == 0 { return true; }
+        self.quit_prompt = true; cx.notify(); false
+    }
+
+    /// Reverts every monitor, then quits once the worker has written everything (or after a safety timeout).
+    pub fn revert_all_and_quit(&mut self, cx: &mut Context<Self>) {
+        self.quit_prompt = false;
+        for i in 0..self.monitors.len() { self.revert_all(i, cx); }
+        self.quitting = true;
+        cx.spawn(async move |this, cx| { cx.background_executor().timer(Duration::from_secs(6)).await; let _ = this.update(cx, |s, cx| s.finish_quit(cx)); }).detach();
+        self.maybe_finish_quit(cx);
+    }
+    fn maybe_finish_quit(&mut self, cx: &mut Context<Self>) { if self.quitting && self.pending_writes.is_empty() { self.finish_quit(cx); } }
+    fn finish_quit(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.quitting) { return; }
+        let me = cx.entity(); cx.defer(move |cx| crate::shutdown_app(&me, cx));
     }
 
     pub fn mutate_settings(&mut self, f: impl FnOnce(&mut GuiSettings), cx: &mut Context<Self>) { f(&mut self.settings); if let Err(e) = settings::save(&self.settings) { self.set_status(format!("Couldn't save settings: {e}"), true, cx); } cx.notify(); }
@@ -199,6 +274,7 @@ impl DaemonState {
                     self.failed.remove(&index); self.discovery_hint = None; self.pending_writes.retain(|&(i, _), _| i != index); self.reloading_mode.remove(&index);
                     let mf = MonitorFeatures::from_vec(features);
                     if self.settings.sync_osd_language && index == self.active && let Some(l) = mf.get("language").and_then(|f| f.selected.as_deref()).and_then(UiLanguage::from_osd_choice_name) { self.settings.ui_language = l; }
+                    if let Some(id) = self.monitors.get(index).map(|m| m.id.clone()) && !self.baselines.contains_key(&id) && !self.comparing.get(&index).copied().unwrap_or(false) { self.baselines.insert(id, undo::capture(&mf.list)); }
                     self.features.insert(index, mf); (pages_dirty, tray_dirty) = (true, true);
                 }
                 E::MonitorFailed { index, hint } => { self.failed.insert(index); self.pending_writes.retain(|&(i, _), _| i != index); self.reloading_mode.remove(&index); if hint.is_some() { self.discovery_hint = hint; } tray_dirty = true; }
@@ -224,11 +300,13 @@ impl DaemonState {
                 E::UpdateApplyFailed { error } => { self.update_applying = None; self.set_status(format!("Update failed: {error}"), true, cx); }
                 E::UpdateManualRequired { message, url } => { self.update_applying = None; self.set_status(message, false, cx); cx.open_url(&url); }
                 E::UpdateRestarting { message } => { self.update_applying = Some(message); self.stop_background_managers(); self.worker.send(WorkerCommand::Shutdown); ipc::cleanup_ipc_file(); cx.quit(); return; }
+                E::BaselineAccepted { index, keys } => self.accept_baseline(index, keys),
                 E::StatusMessage { message, is_error } => { if is_error && message.starts_with("Update check failed:") { self.update_checking = false; } self.set_status(message, is_error, cx); }
             }
         }
         if pages_dirty { self.recompute_visible_pages(); }
         if tray_dirty { self.sync_tray(); }
+        self.maybe_finish_quit(cx);
         cx.notify();
     }
 

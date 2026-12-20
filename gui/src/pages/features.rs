@@ -3,9 +3,9 @@
 use std::rc::Rc;
 
 use asusdisplay::Kind;
-use gpui::{AnyElement, App, Entity, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
+use gpui::{AnyElement, App, Entity, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window, div, px};
 
-use crate::state::{DaemonState, HIDDEN_FEATURES, Page, page_of, section_of};
+use crate::state::{DaemonState, HIDDEN_FEATURES, Page, page_of, section_of, undo};
 use crate::theme::{self, i18n::UiLanguage, tokens};
 use crate::ui::builders::{DEFAULT_DROPDOWN_WIDTH, hbox, hint, opts, segmented_row, switch_row, value_row, vbox, warn_hint};
 use crate::ui::components::{Callback, Variant, button, card, dropdown, row, row_badged, segmented, slider, switch};
@@ -58,6 +58,13 @@ fn feature_row(vr: &MainView, state: &DaemonState, f: &FeatureState, view: &Enti
         hbox(tokens::SPACE_2).flex_wrap().justify_end()
             .child(button(SharedString::from(format!("{key}-switch-user")), "Switch to User", Variant::Primary, false, on_daemon(&vr.daemon, |s, cx| s.write("color-temp", "user".into(), false, cx))))
             .child(raw_ctrl).into_any_element()
+    } else if undo::tracked(f) {
+        // Fixed-width slot, filled only when the setting has changed, so the control never shifts under the cursor.
+        let active = state.active;
+        let undo_btn = state.unsaved_was(key).is_some().then(|| button(SharedString::from(format!("{key}-undo")), "Undo", Variant::Normal, false, on_daemon(&vr.daemon, move |s, cx| s.revert_setting(active, key, cx))));
+        hbox(tokens::SPACE_2).flex_shrink_0().justify_end()
+            .child(div().w(px(UNDO_SLOT_W)).flex_shrink_0().flex().justify_end().children(undo_btn))
+            .child(raw_ctrl).into_any_element()
     } else { raw_ctrl };
     let sub = f.lock_reason.as_ref().map(|r| (SharedString::from(r.display_text()), theme::gold())).or_else(|| f.note.and_then(hint));
     let badge = state.is_pending(state.active, key).then(|| (SharedString::new_static("Syncing…"), theme::foam()));
@@ -78,6 +85,33 @@ pub fn render(vr: &MainView, state: &DaemonState, page: Page, view: &Entity<Main
         _ => render_generic(vr, state, page, view, &mut cards),
     }
     cards
+}
+
+const UNDO_SLOT_W: f32 = 64.0;
+/// Height of the unsaved-changes footer on monitor pages. It's always shown (greyed out when there's nothing
+/// to save), so the page never resizes or gets covered while a control is being adjusted.
+pub const UNSAVED_FOOTER_H: f32 = 56.0;
+
+/// "N unsaved changes · Revert all · Keep" footer for the active monitor, docked below the scrolling page.
+pub fn unsaved_footer(vr: &MainView, state: &DaemonState) -> AnyElement {
+    let (active, keys) = (state.active, state.unsaved_keys(state.active));
+    let n = keys.len();
+    let mut items: Vec<String> = keys.iter().take(3).filter_map(|k| {
+        let f = state.feature(k)?;
+        Some(match state.unsaved_was(k) { Some(was) => format!("{} (was {was})", f.label), None => f.label.to_string() })
+    }).collect();
+    if n > 3 { items.push(format!("+{} more", n - 3)); }
+    let (title, detail) = if n == 0 { ("No unsaved changes".to_string(), "Changes apply instantly. Revert or keep them here.".to_string()) }
+        else { (format!("{n} unsaved change{}", if n == 1 { "" } else { "s" }), items.join(", ")) };
+    div().flex_shrink_0().h(px(UNSAVED_FOOTER_H)).w_full().border_t_1().border_color(if n == 0 { theme::border_subtle() } else { theme::gold() }).bg(theme::surface())
+        .child(hbox(tokens::SPACE_3).h_full().w_full().max_w(px(860.)).mx_auto().px(px(tokens::SPACE_8))
+            .child(div().size(px(7.)).flex_shrink_0().rounded_full().bg(if n == 0 { theme::border_control() } else { theme::gold() }))
+            .child(vbox(2.).flex_1().min_w(px(0.))
+                .child(div().text_size(px(tokens::TYPE_NUM)).font_weight(FontWeight::MEDIUM).text_color(if n == 0 { theme::subtle() } else { theme::text() }).child(title))
+                .child(div().text_size(px(tokens::TYPE_META)).text_color(theme::subtle()).truncate().child(detail)))
+            .child(button("undo-revert-all", "Revert all", Variant::Danger, n == 0, on_daemon(&vr.daemon, move |s, cx| s.revert_all(active, cx))))
+            .child(button("undo-keep", "Keep", Variant::Primary, n == 0, on_daemon(&vr.daemon, move |s, cx| s.keep_changes(active, cx)))))
+        .into_any_element()
 }
 
 fn render_generic(vr: &MainView, state: &DaemonState, page: Page, view: &Entity<MainView>, cards: &mut Vec<AnyElement>) {
@@ -117,7 +151,7 @@ fn render_picture(vr: &MainView, state: &DaemonState, view: &Entity<MainView>, c
     let same = state.monitors.get(active).map_or(0, |cur| state.monitors.iter().filter(|m| m.model_name.eq_ignore_ascii_case(&cur.model_name)).count());
     let mut cmp = vec![row("Before / After Compare", hint("Preview your saved baseline settings or capture the current settings as your new baseline."), hbox(6.)
         .child(button("compare-toggle", if comparing { "Restore Edited" } else { "Preview Saved" }, if comparing { Variant::Primary } else { Variant::Normal }, false, on_daemon(d, move |s, _| s.worker.monitor(MonitorCmd::CompareHold { index: active, active: !comparing }))))
-        .child(button("compare-commit", "Save as Baseline", Variant::Normal, false, on_daemon(d, move |s, _| s.worker.monitor(MonitorCmd::CommitCompareBaseline { index: active }))))).into_any_element()];
+        .child(button("compare-commit", "Save as Baseline", Variant::Normal, false, on_daemon(d, move |s, cx| s.keep_changes(active, cx))))).into_any_element()];
     if same > 1 {
         let ms = state.settings.mode_sync;
         cmp.push(switch_row("mode-sync", "Same-model Mode Sync", hint("Replicates Picture/Color changes and Reset across connected monitors of the same model."), ms, false, on_daemon(d, move |s, cx| { s.worker.monitor(MonitorCmd::SetModeSync { enabled: !ms }); s.mutate_settings(|c| c.mode_sync = !ms, cx); })));

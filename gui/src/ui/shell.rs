@@ -158,7 +158,8 @@ impl MainView {
 
     fn toast(&self, state: &DaemonState) -> Option<impl IntoElement> {
         let toast = state.toast.as_ref()?;
-        Some(div().absolute().bottom(px(tokens::SPACE_4)).right(px(tokens::SPACE_4)).max_w(px(460.)).px(px(14.)).py(px(10.))
+        let lift = if self.page.scope() == PageScope::Monitor && state.has_active_features() { pages::features::UNSAVED_FOOTER_H + tokens::SPACE_4 } else { tokens::SPACE_4 };
+        Some(div().absolute().bottom(px(lift)).right(px(tokens::SPACE_4)).max_w(px(460.)).px(px(14.)).py(px(10.))
             .rounded(px(tokens::R_MD)).bg(theme::overlay()).border_1().border_color(if toast.is_error { theme::love() } else { theme::border_control() }).shadow_lg()
             .flex().items_center().gap(px(10.)).text_size(px(tokens::TYPE_NUM))
             .child(div().size(px(8.)).flex_shrink_0().rounded_full().bg(if toast.is_error { theme::love() } else { theme::foam() }))
@@ -178,6 +179,23 @@ impl MainView {
                 .child(hbox(tokens::SPACE_2).pt(px(tokens::SPACE_2)).justify_end()
                     .child(button("confirm-cancel", "Cancel", Variant::Primary, false, on_view(view, |t, _| t.confirm = None)))
                     .child(button("confirm-ok", c.confirm_label.clone(), Variant::Danger, false, on_view(view, move |t, cx| { t.confirm = None; t.daemon.update(cx, |s, cx| s.write(key, input.clone(), true, cx)); }))))))
+    }
+
+    fn quit_dialog(&self, state: &DaemonState) -> Option<impl IntoElement> {
+        if !state.quit_prompt { return None; }
+        let n = state.unsaved_total();
+        let (d, cancel) = (self.daemon.clone(), on_daemon(&self.daemon, |s, cx| { s.quit_prompt = false; cx.notify(); }));
+        let body = format!("{n} monitor setting{} changed since AsusDisplay started, or since you last clicked Keep. Put them back before quitting, or leave them as they are?", if n == 1 { "" } else { "s" });
+        Some(div().id("quit-confirm").absolute().top_0().left_0().size_full().occlude().bg(theme::backdrop()).flex().items_center().justify_center()
+            .on_mouse_down(MouseButton::Left, move |_, w, cx| cancel(w, cx))
+            .child(vbox(tokens::SPACE_3).w(px(440.)).p(px(20.)).rounded(px(tokens::R_XL)).bg(theme::surface()).border_1().border_color(theme::border_control()).shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Quit with unsaved changes?"))
+                .child(div().text_size(px(tokens::TYPE_NUM)).text_color(theme::subtle()).child(body))
+                .child(hbox(tokens::SPACE_2).pt(px(tokens::SPACE_2)).justify_end()
+                    .child(button("quit-cancel", "Cancel", Variant::Normal, false, on_daemon(&self.daemon, |s, cx| { s.quit_prompt = false; cx.notify(); })))
+                    .child(button("quit-keep", "Keep & Quit", Variant::Primary, false, move |_, cx| { d.update(cx, |s, _| s.quit_prompt = false); crate::shutdown_app(&d, cx); }))
+                    .child(button("quit-revert", "Revert & Quit", Variant::Danger, false, on_daemon(&self.daemon, |s, cx| s.revert_all_and_quit(cx)))))))
     }
 
     fn placeholder(&self, state: &DaemonState) -> Option<AnyElement> {
@@ -214,25 +232,28 @@ impl Render for MainView {
             Page::Settings => pages::settings::render(self, state, &view),
             page => self.placeholder(state).map_or_else(|| pages::features::render(self, state, page, &view), |el| vec![el]),
         };
-        let content = div().id("content").flex_1().h_full().overflow_y_scroll().child(
+        let monitor_page = self.page.scope() == PageScope::Monitor;
+        let scroll = div().id("content").flex_1().min_h(px(0.)).overflow_y_scroll().child(
             vbox(tokens::SPACE_6).w_full().max_w(px(860.)).mx_auto().px(px(tokens::SPACE_8)).py(px(tokens::SPACE_6))
                 .children(self.update_banner(state))
                 .child(div().text_size(px(tokens::TYPE_TITLE)).font_weight(FontWeight::SEMIBOLD).child(self.page.label(lang)))
                 .children(body),
         );
+        let footer = (monitor_page && state.has_active_features()).then(|| pages::features::unsaved_footer(self, state));
+        let content = div().flex_1().h_full().min_w(px(0.)).flex().flex_col().child(scroll).children(footer);
         let client_dec = matches!(window.window_decorations(), Decorations::Client { .. });
         div().id("root").relative().size_full().flex().flex_col().bg(theme::base()).text_color(theme::text()).text_size(px(tokens::TYPE_BODY))
             .when(cfg!(target_os = "linux") && client_dec, |d| d.border_1().border_color(theme::border_subtle()))
             .on_key_down(cx.listener(|t, ev: &KeyDownEvent, _, cx| {
                 let ks = &ev.keystroke;
-                if ks.key == "escape" { (t.open_menu, t.confirm) = (None, None); cx.notify(); }
+                if ks.key == "escape" { (t.open_menu, t.confirm) = (None, None); t.daemon.update(cx, |s, _| s.quit_prompt = false); cx.notify(); }
                 else if (ks.modifiers.control || ks.modifiers.platform) && !ks.modifiers.alt && !ks.modifiers.shift && let Ok(n @ 1..=9) = ks.key.parse::<usize>() {
                     t.daemon.update(cx, |s, cx| s.select_monitor(n - 1, cx));
                 }
             }))
             .child(self.titlebar(state, &view, window))
             .child(div().flex_1().min_h(px(0.)).flex().child(self.sidebar(state, lang, &view)).child(content))
-            .children(self.toast(state)).children(self.confirm_dialog(&view)).children(resize_handles(window))
+            .children(self.toast(state)).children(self.confirm_dialog(&view)).children(self.quit_dialog(state)).children(resize_handles(window))
     }
 }
 

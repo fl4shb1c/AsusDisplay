@@ -128,6 +128,8 @@ pub enum WorkerEvent {
     MultiFrameUpdated { config: MultiFrameConfig }, ZenScreenUpdated { config: ZenScreenConfig }, ReportGenerated { markdown: String },
     CompareStateChanged { index: usize, comparing: bool }, UpdateChecked { info: UpdateInfo, manual: bool }, UpdateApplying { status: String },
     UpdateApplyFailed { error: String }, UpdateManualRequired { message: String, url: String }, UpdateRestarting { message: String }, StatusMessage { message: String, is_error: bool },
+    /// Automation (schedule, AppSync, CLI) changed these settings (`None` = all): fold them into the undo baseline.
+    BaselineAccepted { index: usize, keys: Option<Vec<&'static str>> },
 }
 
 #[cfg(test)]

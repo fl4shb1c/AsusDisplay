@@ -51,6 +51,16 @@ pub(crate) fn shutdown_app(daemon: &Entity<DaemonState>, cx: &mut App) {
     cx.quit();
 }
 
+/// Quit from the tray or Settings: asks first when monitor settings have unsaved changes.
+/// Returns `true` when the app is shutting down now.
+pub(crate) fn request_quit(daemon: &Entity<DaemonState>, cx: &mut App) -> bool {
+    if daemon.update(cx, |s, cx| s.request_quit(cx)) { shutdown_app(daemon, cx); return true; }
+    if let Some(w) = cx.windows().first().copied() {
+        let _ = w.update(cx, |_, w, cx| { w.activate(); cx.activate(true); }); daemon.update(cx, |s, _| s.sync_window_visible(true));
+    } else { open_main_window(cx, daemon.clone()); }
+    false
+}
+
 fn open_main_window(cx: &mut App, daemon: Entity<DaemonState>) -> bool {
     let bounds = Bounds::centered(None, size(px(1060.0), px(740.0)), cx);
     let options = WindowOptions {
@@ -134,7 +144,7 @@ fn main() {
                                     let _ = w.update(cx, |_, w, cx| { w.activate(); cx.activate(true); }); td.update(cx, |s, _| s.sync_window_visible(true));
                                 } else { open_main_window(cx, td.clone()); }
                             }
-                            TrayAction::Quit => { shutdown_app(&td, cx); return true; }
+                            TrayAction::Quit => if request_quit(&td, cx) { return true; },
                             other => td.update(cx, |s, cx| s.handle_tray_action(other, cx)),
                         }
                     }

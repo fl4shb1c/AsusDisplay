@@ -50,6 +50,21 @@ impl WorkerState {
         }
     }
 
+    /// Tells the GUI that automation (not the user) produced these values, so undo shouldn't offer to revert them.
+    pub(crate) fn accept_baseline(&self, index: usize, keys: Option<Vec<&'static str>>) { self.emit(WorkerEvent::BaselineAccepted { index, keys }); }
+
+    /// Settings a write to `key` can change on the monitor (`None` = potentially all of them).
+    pub(crate) fn affected_keys(&mut self, index: usize, key: &'static str) -> Option<Vec<&'static str>> {
+        let m = self.monitors.get_mut(index)?;
+        match key {
+            "reset" => None,
+            "mode" => Some(m.features(false).into_iter().filter(|f| f.key == "mode" || matches!(f.group, "Picture" | "Color" | "HDR" | "Gaming")).map(|f| f.key).collect()),
+            "color-temp" => Some(vec!["color-temp", "red", "green", "blue"]),
+            "blue-light" => Some(vec!["blue-light", "brightness", "blue"]),
+            k => Some(vec![k]),
+        }
+    }
+
     fn emit_profiles(&self) { self.emit(WorkerEvent::ProfilesUpdated { profiles: profiles::list_profiles() }); }
 
     pub(crate) fn handle_profile_cmd(&mut self, cmd: ProfileCmd) {
@@ -148,6 +163,8 @@ impl WorkerState {
             "reset" => { thread::sleep(Duration::from_millis(300)); self.load_monitor(index); }
             "blue-light" => {
                 // Firmware lowers brightness / blue gain with the filter (see `Monitor::raw_set` shadow invalidation).
+                // Give it the same settle time `Monitor::apply_vcp_batch` does before reading them back.
+                thread::sleep(Duration::from_millis(150));
                 if let Some((rx, p)) = interrupt.as_mut() && check_interrupt(index, rx, p) { return; }
                 let Some(m) = self.monitors.get_mut(index) else { return };
                 let defs: Vec<_> = m.features(false).into_iter().filter(|x| matches!(x.key, "blue-light" | "brightness" | "blue")).collect();
@@ -315,6 +332,7 @@ impl WorkerState {
                 s.monitors[i].write(&f, &value, force)?;
                 let item = daemon_feat_item(&s.monitors[i], &f, value.clone(), false, None);
                 s.refresh_after_write(i, &f, &value, true, None);
+                let keys = s.affected_keys(i, f.key); s.accept_baseline(i, keys);
                 Ok(item)
             }),
             R::ApplyProfile { display, name } => match profiles::load_profile(&name) {
@@ -322,7 +340,7 @@ impl WorkerState {
                 Ok(profile) => self.cli_run(display.as_deref(), |s, i| {
                     let n = profiles::apply_profile(&mut s.monitors[i], &profile)?;
                     let item = DaemonItem { model: s.monitors[i].model.clone(), id: s.monitors[i].id.clone(), text: format!("applied profile '{}' ({n} settings)", profile.name), ..Default::default() };
-                    s.load_monitor(i);
+                    s.load_monitor(i); s.accept_baseline(i, None);
                     Ok(item)
                 }),
             },
@@ -387,6 +405,61 @@ mod tests {
         assert_eq!(st.monitors[1].get_vcp(0x10).unwrap().current, 30, "sibling monitor itself was written");
         let sib = updates(&rx, 1);
         assert!(sib.iter().any(|f| f.key == "brightness" && f.current == 30), "GUI never told the sibling's brightness is now 30");
+    }
+
+    /// Runs queued commands the way the worker thread does (coalesce, then handle in order).
+    fn drain(st: &mut WorkerState, rx: &std::sync::mpsc::Receiver<crate::worker::WorkerCommand>) {
+        let mut pending = std::collections::VecDeque::new();
+        loop {
+            crate::worker::coalesce(rx, &mut pending);
+            match pending.pop_front() { Some(crate::worker::WorkerCommand::Monitor(c)) => st.handle_monitor_cmd(c, rx, &mut pending), Some(_) => {}, None => break }
+        }
+    }
+
+    #[test]
+    fn a_burst_of_revert_writes_reaches_the_monitor() {
+        use crate::worker::{WorkerCommand, protocol::MonitorCmd};
+        let (mut st, _rx) = worker(vec![fake_monitor("a", vec![])]);
+        let (tx, crx) = std::sync::mpsc::channel();
+        let w = |key: &'static str, v: &str| WorkerCommand::Monitor(MonitorCmd::Write { index: 0, key, input: v.into(), force: false });
+        // User edits, one at a time…
+        for c in [w("brightness", "20"), w("contrast", "30"), w("blue-light", "2")] { tx.send(c).unwrap(); drain(&mut st, &crx); }
+        // …then Revert all sends every revert at once.
+        for c in [w("brightness", "50"), w("contrast", "80"), w("blue-light", "0")] { tx.send(c).unwrap(); }
+        drain(&mut st, &crx);
+        let m = &mut st.monitors[0];
+        assert_eq!([m.get_vcp(0x10).unwrap().current, m.get_vcp(0x12).unwrap().current, m.get_vcp(0xE6).unwrap().current], [50, 80, 0]);
+    }
+
+    #[test]
+    fn revert_all_order_survives_blue_light_overriding_brightness() {
+        use crate::worker::{WorkerCommand, protocol::MonitorCmd};
+        use crate::state::undo;
+        // Firmware that drops brightness to 20 whenever Blue Light Filter is written (issue seen on an XG27AQDMES).
+        let (mut st, _rx) = worker(vec![fake_monitor("a", vec![(0xE6, 0x10, 20)])]);
+        st.load_monitor(0);
+        let feats = |st: &mut WorkerState| { let m = &mut st.monitors[0]; ["brightness", "blue-light"].map(|k| { let f = m.feature(k).unwrap(); FeatureState::from_reading(&f, None, m.read(&f), false, None) }) };
+        let base = undo::capture(&feats(&mut st));
+        let (tx, crx) = std::sync::mpsc::channel();
+        let w = |key: &'static str, v: String| WorkerCommand::Monitor(MonitorCmd::Write { index: 0, key, input: v, force: false });
+        for c in [w("blue-light", "3".into()), w("brightness", "35".into())] { tx.send(c).unwrap(); drain(&mut st, &crx); }
+        // Revert all sends every revert at once, in `changed_keys` order.
+        let now = feats(&mut st);
+        for k in undo::changed_keys(&now, &base) { tx.send(w(k, undo::revert_input(&base[k]))).unwrap(); }
+        drain(&mut st, &crx);
+        assert!(undo::changed_keys(&feats(&mut st), &base).is_empty(), "monitor still differs from the baseline after one Revert all");
+    }
+
+    #[test]
+    fn cli_set_is_folded_into_the_undo_baseline_after_its_new_value() {
+        // A Waybar/script `asusdisplay set` shouldn't show up as an unsaved change in the GUI.
+        let (mut st, rx) = worker(vec![fake_monitor("a", vec![])]);
+        let req = asusdisplay::daemon_ipc::DaemonRequest::Set { display: None, feature: "brightness".into(), value: "70".into(), force: false };
+        assert!(st.handle_daemon_cli(req).ok);
+        let evs: Vec<WorkerEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let upd = evs.iter().position(|e| matches!(e, WorkerEvent::FeatureUpdated { feature, .. } if feature.key == "brightness" && feature.current == 70));
+        let acc = evs.iter().position(|e| matches!(e, WorkerEvent::BaselineAccepted { index: 0, keys: Some(k) } if k == &vec!["brightness"]));
+        assert!(matches!((upd, acc), (Some(u), Some(a)) if u < a), "expected the new value, then BaselineAccepted");
     }
 
     #[test]

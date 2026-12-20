@@ -68,7 +68,7 @@ pub fn render(vr: &MainView, state: &DaemonState, view: &Entity<MainView>) -> Ve
         switch_row("auto-check-updates", "Check for updates automatically", hint("Checks GitHub Releases in the background on startup and every 6 hours."), auto_upd, false, on_daemon(d, move |s, cx| { s.worker.update(UpdateCmd::SetAutoCheck { enabled: !auto_upd }); s.mutate_settings(|c| c.auto_check_updates = !auto_upd, cx); })),
         row("App updates", hint(update_hint), upd_btns).into_any_element(),
         button_row("github", format!("AsusDisplay {}", env!("CARGO_PKG_VERSION")), hint("Free and open source. A star on GitHub helps other people find it."), "Open GitHub", Variant::Primary, false, |_, cx| cx.open_url(REPO_URL)),
-        button_row("quit", "Quit AsusDisplay", hint("Closing the window keeps it running in the tray. This stops it."), "Quit", Variant::Normal, false, move |_, cx| crate::shutdown_app(&d_quit, cx)),
+        button_row("quit", "Quit AsusDisplay", hint("Closing the window keeps it running in the tray. This stops it."), "Quit", Variant::Normal, false, move |_, cx| { crate::request_quit(&d_quit, cx); }),
     ];
 
     vec![card("Appearance & Language", appearance).into_any_element(), card("Behavior & Power", behavior).into_any_element(), card("Advanced & Diagnostics", advanced).into_any_element()]

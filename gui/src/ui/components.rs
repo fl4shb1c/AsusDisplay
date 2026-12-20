@@ -6,7 +6,7 @@ use std::rc::Rc;
 use asusdisplay::os_controls::ScreenRect;
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, DispatchPhase, Div, ElementId, FocusHandle, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement, Pixels, Rgba, ScrollDelta, ScrollWheelEvent, SharedString,
     StatefulInteractiveElement, Styled, Window, anchored, canvas, deferred, div,
     prelude::FluentBuilder, px, relative,
@@ -129,7 +129,12 @@ pub fn segmented<V: AsRef<str>, L: AsRef<str>>(id: &str, options: &[(V, L)], sel
 pub fn dropdown<V: AsRef<str>, L: AsRef<str>>(id: &str, options: &[(V, L)], selected: Option<&str>, open: bool, disabled: bool, width: Pixels, placeholder: &'static str, on_open: Callback<bool>, on_select: Callback<String>) -> impl IntoElement {
     let matched = selected.and_then(|s| options.iter().find(|(v, _)| v.as_ref() == s));
     let (current, toggle) = (matched.map_or_else(|| placeholder.to_string(), |(_, l)| l.as_ref().to_string()), on_open.clone());
-    let trigger = div().id(SharedString::from(format!("{id}-trigger"))).min_w(width).min_h(px(tokens::BUTTON_MIN_HEIGHT))
+    // The trigger's bounds, so a press on it isn't treated as "outside the menu" (which would close the menu and
+    // let the click that follows reopen it). Pressing the trigger again now closes the menu.
+    let trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
+    let tb = trigger_bounds.clone();
+    let trigger = div().id(SharedString::from(format!("{id}-trigger"))).relative().min_w(width).min_h(px(tokens::BUTTON_MIN_HEIGHT))
+        .child(canvas(move |b, _, _| tb.set(Some(b)), |_, _, _, _| {}).absolute().size_full())
         .px(px(tokens::SPACE_3)).py(px(6.)).rounded(px(tokens::R_SM)).bg(theme::overlay())
         .border_1().border_color(if open { theme::focus_ring() } else { theme::border_control() })
         .flex().items_center().justify_between().gap(px(tokens::SPACE_2))
@@ -141,7 +146,7 @@ pub fn dropdown<V: AsRef<str>, L: AsRef<str>>(id: &str, options: &[(V, L)], sele
         deferred(anchored().snap_to_window_with_margin(px(tokens::SPACE_2)).child(
             div().id(SharedString::from(format!("{id}-menu"))).occlude().mt(px(tokens::SPACE_1)).min_w(width).max_h(px(320.)).overflow_y_scroll()
                 .p(px(tokens::SPACE_1)).rounded(px(tokens::R_MD)).bg(theme::surface()).border_1().border_color(theme::border_control()).shadow_lg()
-                .on_mouse_down_out(move |_, w, cx| close(false, w, cx))
+                .on_mouse_down_out(move |ev: &MouseDownEvent, w, cx| if !trigger_bounds.get().is_some_and(|b| b.contains(&ev.position)) { close(false, w, cx) })
                 .children(options.iter().map(|(v, l)| {
                     let (value, label) = (v.as_ref().to_string(), l.as_ref().to_string());
                     let (active, on_select, on_open) = (selected == Some(value.as_str()), on_select.clone(), on_open.clone());

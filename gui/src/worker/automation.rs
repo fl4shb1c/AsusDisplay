@@ -40,8 +40,8 @@ impl WorkerState {
         let active_entry = entry.as_ref().map(|e| format!("{} ({})", e.name, e.time_label()));
         if let Some(e) = entry {
             for i in targets {
-                if let Some(p) = &e.target_profile { self.apply_profile(i, p); }
-                else if let Some(lvl) = e.target_brightness { self.write(i, "brightness", &lvl.to_string(), false); if let Some(f) = self.monitors.get_mut(i).and_then(|m| m.feature("brightness")) { self.reload_feature(i, &f); } }
+                if let Some(p) = &e.target_profile { self.apply_profile(i, p); self.accept_baseline(i, None); }
+                else if let Some(lvl) = e.target_brightness { self.write(i, "brightness", &lvl.to_string(), false); if let Some(f) = self.monitors.get_mut(i).and_then(|m| m.feature("brightness")) { self.reload_feature(i, &f); } self.accept_baseline(i, Some(vec!["brightness"])); }
             }
         }
         self.emit(WorkerEvent::ScheduleUpdated { config: self.schedule_config.clone(), active_entry });
@@ -57,8 +57,11 @@ impl WorkerState {
         self.last_appsync_key = Some(dedup);
         let active_rule = matched.as_ref().map(|r| r.name.clone());
         match matched {
-            Some(rule) => for i in targets { if let Some(p) = &rule.target_profile { self.apply_profile(i, p); } else if let Some(m) = rule.target_mode { self.write(i, "mode", &m.to_string(), false); } },
-            None => if let Some(m) = self.appsync_config.default_mode { let s = m.to_string(); for i in targets { self.write(i, "mode", &s, false); } },
+            Some(rule) => for i in targets {
+                if let Some(p) = &rule.target_profile { self.apply_profile(i, p); self.accept_baseline(i, None); }
+                else if let Some(m) = rule.target_mode { self.write(i, "mode", &m.to_string(), false); let keys = self.affected_keys(i, "mode"); self.accept_baseline(i, keys); }
+            },
+            None => if let Some(m) = self.appsync_config.default_mode { let s = m.to_string(); for i in targets { self.write(i, "mode", &s, false); let keys = self.affected_keys(i, "mode"); self.accept_baseline(i, keys); } },
         }
         self.emit(WorkerEvent::AppSyncUpdated { config: self.appsync_config.clone(), active_rule });
     }
