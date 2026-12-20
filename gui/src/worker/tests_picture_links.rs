@@ -14,6 +14,7 @@ impl Ddc for LinkedDdc {
     fn set(&mut self, code: u8, value: u16) -> asusdisplay::Result<()> {
         let mut v = self.values.lock().unwrap();
         v.get_mut(&code).ok_or_else(|| format!("0x{code:02X} unsupported"))?.current = value;
+        if code == 0xEE && value == 1 && v[&0x10].current == 41 { v.get_mut(&0xEE).unwrap().current = 0; return Ok(()); } // marker: not at 120 Hz, ELMB ignored
         match code {
             0xEE if value == 1 => v.get_mut(&0xFD).unwrap().current &= !0x0001,     // ELMB on: Adaptive-Sync off (probed)
             0xFD if value & 0x0001 != 0 => v.get_mut(&0xEE).unwrap().current = 0,   // Adaptive-Sync on: ELMB off (manual)
@@ -64,4 +65,14 @@ fn changing_colour_space_refreshes_the_picture() {
     let (mut st, rx) = worker(0, 0x7829);
     st.write(0, "color-space", "srgb", false);
     assert!(updates(&rx).iter().any(|f| f.key == "brightness" && f.current == 80), "brightness left stale after the colour space changed it");
+}
+
+#[test]
+fn a_refused_elmb_says_why() {
+    // At 240 Hz the monitor ignores ELMB (confirmed on an XG27AQDMES): the user gets a reason, not a silent flip back.
+    let (mut st, rx) = worker(0, 0x7829);
+    st.monitors[0].set_vcp(0x10, 41).unwrap();
+    st.write(0, "elmb", "on", false);
+    let msgs: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|e| match e { WorkerEvent::StatusMessage { message, .. } => Some(message), _ => None }).collect();
+    assert!(msgs.iter().any(|m| m.contains("120 Hz")), "{msgs:?}");
 }

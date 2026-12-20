@@ -38,7 +38,8 @@ fn reads_the_probed_values() {
     // Probe: 0x0F00 = distance off, 15 minutes; 0x0502 = 90 cm, 5 minutes.
     let (mut m, _) = monitor("XG27AQDMES", XG27AQDMES_CAPS, 0x0F00, 0x0FFF);
     let (dist, timer) = (m.feature("proximity-distance").unwrap(), m.feature("proximity-timer").unwrap());
-    assert_eq!((m.read(&dist).unwrap().text, m.read(&timer).unwrap().text), ("Off".to_string(), "15 minutes".to_string()));
+    assert_eq!(m.read(&dist).unwrap().text, "Off");
+    assert!(m.read(&timer).unwrap().unavailable, "screen-off time is greyed out while distance is off");
     let (mut m, _) = monitor("XG27AQDMES", XG27AQDMES_CAPS, 0x0502, 0x0FFF);
     assert_eq!((m.read(&dist).unwrap().text, m.read(&timer).unwrap().text), ("Up to 90 cm".to_string(), "5 minutes".to_string()));
 }
@@ -61,4 +62,15 @@ fn older_models_keep_rest_reminder() {
     let (mut m, _) = monitor("XG27AQ", caps, 0x0000, 0x000C);
     let keys: Vec<&str> = m.features(false).iter().map(|f| f.key).collect();
     assert!(keys.contains(&"rest-reminder") && !keys.contains(&"proximity-distance"), "{keys:?}");
+}
+
+#[test]
+fn screen_off_time_is_unavailable_while_distance_is_off() {
+    // Matches the OSD, which greys the timer out until a detection distance is chosen.
+    let (mut m, _) = monitor("XG27AQDMES", XG27AQDMES_CAPS, 0x0F00, 0x0FFF);
+    let timer = m.feature("proximity-timer").unwrap();
+    let r = m.read(&timer).unwrap();
+    assert!(r.unavailable && r.text.contains("detection distance"), "{r:?}");
+    let (mut m, _) = monitor("XG27AQDMES", XG27AQDMES_CAPS, 0x0F02, 0x0FFF);
+    assert!(!m.read(&timer).unwrap().unavailable);
 }

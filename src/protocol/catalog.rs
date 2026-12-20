@@ -296,7 +296,7 @@ fn build_features(model: &str, filter_table: Option<Table>) -> Vec<Feature> {
         c("proximity-distance", "Proximity Sensor Distance", 0xED, "OLED Care", PROXIMITY_DISTANCE).packed(0x00FF).need(PROXIMITY_VALUES)
             .note("Neo Proximity Sensor: the screen goes black when you're away for the screen-off time."),
         c("proximity-timer", "Proximity Screen-off Time", 0xED, "OLED Care", PROXIMITY_TIMER).packed(0xFF00).need(PROXIMITY_VALUES)
-            .note("Only used while the detection distance is on."),
+            .note("Used while a detection distance is set."),
         c("pip-mode", "PIP/PBP Layout", 0xF4, "PIP", PIP_MODES),
         c("pip-source-a", "PIP Window A Source", 0xF5, "PIP", INPUTS_LO).packed(0x00FF), c("pip-source-b", "PIP Window B Source", 0xF5, "PIP", INPUTS_HI).packed(0xFF00),
         c("pip-mode-a", "PIP Window A Mode", 0xF6, "PIP", modes_choices(line, false)).packed(0x00FF), c("pip-mode-b", "PIP Window B Mode", 0xF6, "PIP", modes_choices(line, true)).packed(0xFF00),
@@ -312,7 +312,7 @@ fn build_features(model: &str, filter_table: Option<Table>) -> Vec<Feature> {
     }
     if gaming_mon {
         push(c("color-space", "Display Color Space", MODE, "Color", COLOR_SPACES).packed(0xFF00).only(New).need(&[0x0100, 0x0200]));
-        push(c("elmb", "ELMB", 0xEE, "Gaming", OFF_ON).only(New).note("Extreme Low Motion Blur, at 120 Hz. Turning it on switches Adaptive-Sync off."));
+        push(c("elmb", "ELMB", 0xEE, "Gaming", OFF_ON).only(New).note("Extreme Low Motion Blur. Only works at 120 Hz; turning it on switches Adaptive-Sync off."));
     }
     if proart { push(t("preset-lock", "Preset Lock", 0x0004, "Picture")); }
     push(t("screen-saver", "Screen Dimming", 0x0008, "OLED Care"));

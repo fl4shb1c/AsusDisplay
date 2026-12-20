@@ -152,7 +152,11 @@ impl WorkerState {
             "elmb" | "vrr" => {
                 let Some(m) = self.monitors.get_mut(index) else { return };
                 let defs: Vec<_> = m.features(false).into_iter().filter(|x| matches!(x.key, "elmb" | "vrr")).collect();
+                // The monitor silently ignores ELMB outside 120 Hz: say so instead of just flipping the switch back.
+                let refused = f.key == "elmb" && input.trim().eq_ignore_ascii_case("on")
+                    && defs.iter().find(|x| x.key == "elmb").and_then(|e| m.read(e).ok()).is_some_and(|r| r.selected.as_deref() == Some("off"));
                 self.reload_subset(index, &defs, &mut HashMap::new(), interrupt);
+                if refused { self.emit_status("The monitor didn't turn ELMB on. It only works at 120 Hz: set your display to 120 Hz in your system settings first.", true); }
             }
             "mode" => {
                 let mut cache = HashMap::new();
