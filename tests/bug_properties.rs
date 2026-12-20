@@ -677,7 +677,8 @@ fn prop_class_b_gating_and_locked_vcp() {
                 if matches!(f.kind, Kind::Toggle | Kind::Info | Kind::Action) && locked {
                     return Err(format!("Toggle/Info/Action '{}' falsely locked on {vcp:?}", f.key));
                 }
-                if f.kind == Kind::Continuous && c.sample_max > 254 && locked {
+                // A packed slider owns one byte of a shared code (OSD timeout/transparency in 0xE9): the packed rule below governs it.
+                if f.kind == Kind::Continuous && !f.packed && c.sample_max > 254 && locked {
                     return Err(format!("Continuous '{}' with max>254 falsely locked on {vcp:?}", f.key));
                 }
                 if f.packed {

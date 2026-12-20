@@ -91,7 +91,8 @@ pub fn capture_profile(mon: &mut Monitor, name: &str) -> Result<MonitorProfile> 
     let (legacy, is_asus) = (!mon.new_table(), mon.is_asus() || mon.is_asus_vcp());
     let mut codes: BTreeMap<u8, Vec<Feature>> = BTreeMap::new();
     for f in mon.features(false) {
-        if matches!(f.kind, Kind::Action | Kind::Info) || f.force || BLOCKED_VCP_CODES.contains(&f.code) || (legacy && f.code == 0xF8) { continue; }
+        // 0xFC holds the key locks: a profile must never lock the joystick when applied.
+        if matches!(f.kind, Kind::Action | Kind::Info) || f.force || BLOCKED_VCP_CODES.contains(&f.code) || (legacy && f.code == 0xF8) || f.code == 0xFC { continue; }
         codes.entry(f.code).or_default().push(f);
     }
     for c in CORE_VCP_CODES {

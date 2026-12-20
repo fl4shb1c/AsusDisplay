@@ -59,11 +59,12 @@ pub fn revert_input(b: &Base) -> String {
 }
 
 /// Keys of `features` that differ from `baseline`, ordered for a safe bulk revert, like `Monitor::apply_vcp_batch`:
-/// picture mode first (it reloads most other values), colour temperature next (it unlocks RGB gains), then
-/// Blue Light Filter (firmware overrides brightness and blue gain when it's written), then everything else.
+/// picture mode first (it reloads most other values), then colour space (it re-maps the picture), colour temperature
+/// (it unlocks RGB gains), Blue Light Filter (firmware overrides brightness and blue gain when it's written), ELMB
+/// before Adaptive-Sync (ELMB on switches Adaptive-Sync off), then everything else.
 pub fn changed_keys(features: &[FeatureState], baseline: &Baseline) -> Vec<&'static str> {
     let mut keys: Vec<&'static str> = features.iter().filter(|f| baseline.get(f.key).is_some_and(|b| is_changed(f, b))).map(|f| f.key).collect();
-    keys.sort_by_key(|k| match *k { "mode" => 0, "color-temp" => 1, "blue-light" => 2, _ => 3 });
+    keys.sort_by_key(|k| match *k { "mode" => 0, "color-space" => 1, "color-temp" => 2, "blue-light" => 3, "elmb" => 4, _ => 5 });
     keys
 }
 
@@ -101,6 +102,13 @@ mod tests {
         let base = capture(&[slider("brightness", 50), slider("blue", 100), slider("blue-light", 0)]);
         let now = [slider("brightness", 20), slider("blue", 60), slider("blue-light", 3)];
         assert_eq!(changed_keys(&now, &base), ["blue-light", "brightness", "blue"]);
+    }
+
+    #[test]
+    fn colour_space_follows_mode_and_elmb_precedes_adaptive_sync() {
+        let base = capture(&[choice("mode", Some("racing"), 5), choice("color-space", Some("wide-gamut"), 0), choice("elmb", Some("off"), 0), toggle("vrr", true)]);
+        let now = [choice("mode", Some("fps"), 7), choice("color-space", Some("srgb"), 0x100), choice("elmb", Some("on"), 1), toggle("vrr", false)];
+        assert_eq!(changed_keys(&now, &base), ["mode", "color-space", "elmb", "vrr"]);
     }
 
     #[test]

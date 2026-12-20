@@ -58,7 +58,8 @@ impl WorkerState {
         let m = self.monitors.get_mut(index)?;
         match key {
             "reset" => None,
-            "mode" => Some(m.features(false).into_iter().filter(|f| f.key == "mode" || matches!(f.group, "Picture" | "Color" | "HDR" | "Gaming")).map(|f| f.key).collect()),
+            "mode" | "color-space" => Some(m.features(false).into_iter().filter(|f| f.key == "mode" || matches!(f.group, "Picture" | "Color" | "HDR" | "Gaming")).map(|f| f.key).collect()),
+            "elmb" | "vrr" => Some(vec!["elmb", "vrr"]),
             "color-temp" => Some(vec!["color-temp", "red", "green", "blue"]),
             "blue-light" => Some(vec!["blue-light", "brightness", "blue"]),
             k => Some(vec![k]),
@@ -140,6 +141,19 @@ impl WorkerState {
 
     fn refresh_after_write(&mut self, index: usize, f: &Feature, input: &str, force_slider_reload: bool, mut interrupt: Option<(&Receiver<WorkerCommand>, &mut VecDeque<WorkerCommand>)>) {
         match f.key {
+            // Colour space re-maps the picture, and ELMB / Adaptive-Sync switch each other off: re-read what moved with them.
+            "color-space" => {
+                thread::sleep(Duration::from_millis(150));
+                if let Some((rx, p)) = interrupt.as_mut() && check_interrupt(index, rx, p) { return; }
+                let Some(m) = self.monitors.get_mut(index) else { return };
+                let defs: Vec<_> = m.features(false).into_iter().filter(|x| x.key == "mode" || matches!(x.group, "Picture" | "Color" | "HDR" | "Gaming")).collect();
+                self.reload_subset(index, &defs, &mut HashMap::new(), interrupt);
+            }
+            "elmb" | "vrr" => {
+                let Some(m) = self.monitors.get_mut(index) else { return };
+                let defs: Vec<_> = m.features(false).into_iter().filter(|x| matches!(x.key, "elmb" | "vrr")).collect();
+                self.reload_subset(index, &defs, &mut HashMap::new(), interrupt);
+            }
             "mode" => {
                 let mut cache = HashMap::new();
                 for attempt in 0..7 {
@@ -188,7 +202,9 @@ impl WorkerState {
             let os_hdr = self.os_hdr_for(index);
             if let Some(m) = self.monitors.get_mut(index) {
                 let mut cache = HashMap::new();
-                let updated: Vec<_> = batch.iter().filter_map(|&(k, _, _)| m.feature(k).map(|f| Self::read_state_cached(m, &f, &mut cache, os_hdr, None))).filter(|s| s.supported).collect();
+                let mut keys: Vec<&'static str> = batch.iter().map(|&(k, _, _)| k).collect();
+                if keys.contains(&"vrr") { keys.push("elmb"); }
+                let updated: Vec<_> = keys.into_iter().filter_map(|k| m.feature(k).map(|f| Self::read_state_cached(m, &f, &mut cache, os_hdr, None))).filter(|s| s.supported).collect();
                 if !updated.is_empty() { self.emit(WorkerEvent::FeaturesUpdated { index, features: updated }); }
             }
         }

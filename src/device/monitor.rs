@@ -205,6 +205,7 @@ impl Monitor {
         if f.force && !force { return Err(format!("{}: {} Use --force to do it anyway.", f.key, f.note.unwrap_or("disruptive."))); }
         let input = input.trim();
         match f.kind {
+            Kind::Continuous if f.packed => { let v = self.packed_slider_raw(f, input)?; self.raw_set(f.code, v)?; }
             Kind::Continuous => { let v = self.slider_value(f, input)?; self.raw_set(f.code, v)?; if f.code == catalog::BLUE_LIGHT { self.delay(100); } }
             Kind::Toggle => { if !force && self.support_reason(f).is_some() { return Err(format!("{} does not support {}", self.model, f.key)); } let v = self.toggle_value(f, input)?; self.raw_set(f.code, v)?; }
             _ => { let v = self.choice_value(f, input, force)?; self.write_choice(f, v)?; }
@@ -251,7 +252,7 @@ impl Monitor {
     pub fn capture_compare_snapshot_cached(&mut self, cache: &mut HashMap<u8, Result<Vcp>>) -> BTreeMap<u8, u16> {
         let (nt, mut snap, mut locked_codes) = (self.new_table(), BTreeMap::new(), [false; 256]);
         for f in self.features(false) {
-            if matches!(f.kind, Kind::Action | Kind::Info) || f.force || matches!(f.code, catalog::INPUT_SOURCE | 0xF3 | catalog::TOGGLES) || Self::is_blocked_code(f.code, nt) { continue; }
+            if matches!(f.kind, Kind::Action | Kind::Info) || f.force || matches!(f.code, catalog::INPUT_SOURCE | 0xF3 | catalog::TOGGLES | 0xFC) || Self::is_blocked_code(f.code, nt) { continue; }
             if let Ok(v) = self.read_vcp_cached(f.code, cache) {
                 if is_locked_vcp(&f, v) { locked_codes[usize::from(f.code)] = true; snap.remove(&f.code); }
                 else if !locked_codes[usize::from(f.code)] { snap.insert(f.code, v.current); }
@@ -276,6 +277,20 @@ impl Monitor {
         let max = eff_max(raw_max);
         if n < 0 || n > i64::from(max) { return Err(format!("{} goes from 0 to {max}", f.key)); }
         Ok(n as u16)
+    }
+
+    /// A slider that owns one byte of a shared code (e.g. OSD timeout and transparency in 0xE9): checks the input against
+    /// that byte's own range and returns the whole code's new value with the other byte left as it is.
+    fn packed_slider_raw(&mut self, f: &Feature, input: &str) -> Result<u16> {
+        let bad = || format!("{} needs a number, got '{input}'", f.key);
+        let raw = self.raw_get(f.code)?;
+        let (part, shift) = (packed_slider_part(f, raw), f.mask.trailing_zeros());
+        let cur = i64::from(part.current);
+        let n = match input.strip_prefix('+').map(|s| (true, s)).or_else(|| input.strip_prefix('-').map(|s| (false, s))) {
+            Some((add, step)) => { let d = parse_number(step).filter(|&n| n >= 0).ok_or_else(bad)?; (if add { cur + d } else { cur - d }).clamp(0, i64::from(part.max)) }
+            None => { let n = parse_number(input).ok_or_else(bad)?; if n < 0 || n > i64::from(part.max) { return Err(format!("{} goes from 0 to {}", f.key, part.max)); } n }
+        };
+        Ok((raw.current & !f.mask) | (((n as u16) << shift) & f.mask))
     }
 
     fn toggle_value(&mut self, f: &Feature, input: &str) -> Result<u16> {
@@ -310,6 +325,13 @@ impl Monitor {
     }
 }
 
+/// The byte a packed slider owns, shifted down: current and max of 0x141E/0x6478 read as 0x1E/0x78 for mask 0x00FF.
+fn packed_slider_part(f: &Feature, v: Vcp) -> Vcp {
+    if !(f.packed && f.kind == Kind::Continuous) { return v; }
+    let shift = f.mask.trailing_zeros();
+    Vcp { current: (v.current & f.mask) >> shift, max: (v.max & f.mask) >> shift }
+}
+
 pub fn choice_is_declared(f: &Feature, value: u16, declared: &[u16]) -> bool {
     if declared.is_empty() || declared.contains(&value) { return true; }
     if f.key == "hdr" {
@@ -334,6 +356,7 @@ fn describe(f: &Feature, vcp: Vcp) -> Reading {
     let mut r = Reading { current: vcp.current, max: vcp.max, text: String::new(), unavailable: is_locked_vcp(f, vcp), on: None, selected: None };
     r.text = match f.kind {
         _ if r.unavailable => if matches!(f.group, "Picture" | "Color" | "Gaming" | "GamePlus" | "HDR") { "n/a in current mode" } else { "n/a" }.into(),
+        Kind::Continuous if f.packed => { let p = packed_slider_part(f, vcp); (r.current, r.max) = (p.current, p.max); format!("{} / {}", p.current, p.max) }
         Kind::Continuous => { r.max = if f.code == catalog::HUE && vcp.max == 0 { 100 } else { vcp.max }; format!("{} / {}", vcp.current, r.max) }
         Kind::Toggle => { let on = vcp.current & f.bit != 0; r.on = Some(on); (if on { "on" } else { "off" }).into() }
         Kind::Enum => match f.choice_for(vcp.current) {

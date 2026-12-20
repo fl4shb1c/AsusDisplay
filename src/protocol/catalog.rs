@@ -100,6 +100,8 @@ impl Feature {
     fn avoid(self, avoid: &'static [u16]) -> Self { Self { avoid, ..self } }
     fn oled_hidden(self) -> Self { Self { hide_oled: true, ..self } }
     fn packed(self, mask: u16) -> Self { Self { packed: true, mask, ..self } }
+    /// A toggle bit on a code other than the 0xFD OLED/gaming toggles.
+    fn on_code(self, code: u8) -> Self { Self { code, ..self } }
 
     #[inline]
     pub fn group_rank(&self) -> usize {
@@ -129,8 +131,14 @@ macro_rules! packed_choices {
 }
 
 const OFF_ON: &[Choice] = choices![(0, "off", "Off"), (1, "on", "On")];
+/// MCCS 0x8D Audio Mute: 1 = muted, 2 = not muted.
+const MUTE: &[Choice] = choices![(2, "off", "Off"), (1, "on", "On")];
+/// ROG new-table System Setup switches, one bit each in 0xFC (probed on an XG27AQDMES, firmware 103).
+const SYSTEM_SWITCHES: u8 = 0xFC;
 const POWER_CHOICES: &[Choice] = choices![(1, "on", "On"), (4, "standby", "Standby"), (5, "off", "Off")];
 const RESET_CHOICES: &[Choice] = choices![(1, "reset", "Reset to defaults")];
+/// ROG new-table Display Color Space, the high byte of 0xDC; GameVisual mode is the low byte (probed on an XG27AQDMES).
+const COLOR_SPACES: &[Choice] = choices![(0x0000, "wide-gamut", "Wide Gamut"), (0x0100, "srgb", "sRGB"), (0x0200, "dci-p3", "DCI-P3")];
 const GAMMA_CHOICES: &[Choice] = choices![(0x5000, "1.8", "1.8"), (0x6400, "2.0", "2.0"), (0x7800, "2.2", "2.2"), (0x8C00, "2.4", "2.4"), (0x9600, "2.5", "2.5"), (0xA000, "2.6", "2.6")];
 const CT_PROART: &[Choice] = choices![(0x04, "5000k", "5000K"), (0x0E, "5500k", "5500K"), (0x05, "6500k", "6500K"), (0x06, "7500k", "7500K"), (0x08, "9300k", "9300K"), (0x10, "12000k", "12000K"), (0x0F, "p3-theater", "P3-Theater"), (0x11, "m-model", "M Model")];
 const CT_WARM: &[Choice] = choices![(0x05, "warm", "Warm"), (0x06, "normal", "Normal"), (0x08, "cool", "Cool"), (0x0B, "user", "User")];
@@ -201,6 +209,11 @@ const REST_REMINDER: &[Choice] = choices![
     (0, "off", "Off"), (1, "5min", "5 min"), (2, "10min", "10 min"), (3, "15min", "15 min"), (4, "20min", "20 min"), (5, "25min", "25 min"), (6, "30min", "30 min"),
     (7, "35min", "35 min"), (8, "40min", "40 min"), (9, "45min", "45 min"), (10, "50min", "50 min"), (11, "55min", "55 min"), (12, "60min", "60 min"),
 ];
+/// Neo Proximity Sensor (ROG OLED Care Pro), packed into 0xED: low byte = detection distance, high byte = screen-off minutes.
+/// Monitors with the sensor advertise the minute values (0x0500/0x0A00/0x0F00) in their capabilities; older models keep 0xED as Rest Reminder.
+const PROXIMITY_DISTANCE: &[Choice] = choices![(0x00, "off", "Off"), (0x01, "120cm", "Up to 120 cm"), (0x02, "90cm", "Up to 90 cm"), (0x03, "60cm", "Up to 60 cm"), (0xFF, "tailored", "Tailored")];
+const PROXIMITY_TIMER: &[Choice] = choices![(0x0500, "5min", "5 minutes"), (0x0A00, "10min", "10 minutes"), (0x0F00, "15min", "15 minutes")];
+const PROXIMITY_VALUES: &[u16] = &[0x0500, 0x0A00, 0x0F00];
 const KVM_CHOICES: &[Choice] = choices![(1, "smart", "Smart KVM"), (2, "usb-b", "USB-B Upstream"), (3, "usb-c", "USB-C Upstream"), (4, "auto", "Auto KVM")];
 const PIP_MODES: &[Choice] = choices![(0, "off", "Off"), (1, "pip-tr", "PIP top-right"), (2, "pip-tl", "PIP top-left"), (3, "pip-br", "PIP bottom-right"), (4, "pip-bl", "PIP bottom-left"), (5, "pbp", "PBP 50/50"), (6, "pbp-wide-a", "PBP wide A"), (7, "pbp-wide-b", "PBP wide B")];
 const OLED_REMINDER: &[Choice] = choices![(0, "off", "Off"), (2, "2h", "Every 2 hours"), (4, "4h", "Every 4 hours"), (8, "8h", "Every 8 hours")];
@@ -265,7 +278,10 @@ fn build_features(model: &str, filter_table: Option<Table>) -> Vec<Feature> {
         c("language", "OSD Language", OSD_LANGUAGE, "System", LANGUAGES).mask(0x00FF),
         c("power", "Power", POWER_MODE, "System", POWER_CHOICES).forced("The monitor may stop answering until you press its power button."),
         i("battery", "Battery (%)", BATTERY, "System"), pd("pd-in", "USB-C Power In", PD_IN), pd("pd-out", "USB-C Power Out", PD_OUT),
-        if proart { c("mode", "Preset", PROART_PRESET, "Picture", PROART_PRESETS) } else { c("mode", if line == ProductLine::Gaming { "GameVisual" } else { "Splendid" }, MODE, "Picture", modes_choices(line, false)).mask(0x00FF) },
+        if proart { c("mode", "Preset", PROART_PRESET, "Picture", PROART_PRESETS) }
+        // New-table gaming monitors keep Display Color Space in 0xDC's high byte: write only the mode byte so a GameVisual change keeps it.
+        else if gaming_mon { c("mode", "GameVisual", MODE, "Picture", modes_choices(line, false)).packed(0x00FF).only(New) }
+        else { c("mode", if line == ProductLine::Gaming { "GameVisual" } else { "Splendid" }, MODE, "Picture", modes_choices(line, false)).mask(0x00FF) },
         s("od", "Variable OD", 0xE0, "Gaming").oled_hidden(),
         c("power-saving", "Power Saving", 0xE1, "System", ps).only(New), c("power-saving", "Power Saving", 0xEE, "System", ps).only(Legacy),
         c("ascr", "ASCR", 0xE1, "Picture", OFF_ON).only(Legacy).oled_hidden(),
@@ -276,7 +292,11 @@ fn build_features(model: &str, filter_table: Option<Table>) -> Vec<Feature> {
         a("gameplus-position", "GamePlus Position", 0xE8, "GamePlus", GAMEPLUS_POS).avoid(&[0xFE]), c("fps-counter", "FPS Counter", 0xEA, "GamePlus", FPS_COUNTER),
         a("osd", "OSD Keys", OSD_OPERATE, "OSD", if proart { OSD_KEYS_PROART } else { OSD_KEYS }),
         a("reset", "Reset Mode", RESET_MODE, "System", RESET_CHOICES).forced("Resets every setting of the current picture mode to factory defaults."),
-        c("rest-reminder", "Rest Reminder", 0xED, "System", REST_REMINDER), c("kvm", "KVM", 0xF3, "System", KVM_CHOICES).need(&[1, 2, 3, 4]),
+        c("rest-reminder", "Rest Reminder", 0xED, "System", REST_REMINDER).avoid(PROXIMITY_VALUES), c("kvm", "KVM", 0xF3, "System", KVM_CHOICES).need(&[1, 2, 3, 4]),
+        c("proximity-distance", "Proximity Sensor Distance", 0xED, "OLED Care", PROXIMITY_DISTANCE).packed(0x00FF).need(PROXIMITY_VALUES)
+            .note("Neo Proximity Sensor: the screen goes black when you're away for the screen-off time."),
+        c("proximity-timer", "Proximity Screen-off Time", 0xED, "OLED Care", PROXIMITY_TIMER).packed(0xFF00).need(PROXIMITY_VALUES)
+            .note("Only used while the detection distance is on."),
         c("pip-mode", "PIP/PBP Layout", 0xF4, "PIP", PIP_MODES),
         c("pip-source-a", "PIP Window A Source", 0xF5, "PIP", INPUTS_LO).packed(0x00FF), c("pip-source-b", "PIP Window B Source", 0xF5, "PIP", INPUTS_HI).packed(0xFF00),
         c("pip-mode-a", "PIP Window A Mode", 0xF6, "PIP", modes_choices(line, false)).packed(0x00FF), c("pip-mode-b", "PIP Window B Mode", 0xF6, "PIP", modes_choices(line, true)).packed(0xFF00),
@@ -286,6 +306,14 @@ fn build_features(model: &str, filter_table: Option<Table>) -> Vec<Feature> {
         t("ascr", "ASCR", 0x0002, "Picture").oled_hidden(),
     ] { push(f); }
     if gaming_mon { push(t("sniper", "Sniper", 0x0004, "GamePlus")); }
+    if gaming_mon {
+        // Legacy-table GameVisual: 0xDC holds the mode alone, written whole as before.
+        push(c("mode", "GameVisual", MODE, "Picture", modes_choices(line, false)).mask(0x00FF).only(Legacy));
+    }
+    if gaming_mon {
+        push(c("color-space", "Display Color Space", MODE, "Color", COLOR_SPACES).packed(0xFF00).only(New).need(&[0x0100, 0x0200]));
+        push(c("elmb", "ELMB", 0xEE, "Gaming", OFF_ON).only(New).note("Extreme Low Motion Blur, at 120 Hz. Turning it on switches Adaptive-Sync off."));
+    }
     if proart { push(t("preset-lock", "Preset Lock", 0x0004, "Picture")); }
     push(t("screen-saver", "Screen Dimming", 0x0008, "OLED Care"));
     push(t("pixel-cleaning", "Pixel Cleaning", 0x0010, "OLED Care").forced("Starts the 6 minute pixel cleaning cycle. The screen goes dark."));
@@ -293,6 +321,17 @@ fn build_features(model: &str, filter_table: Option<Table>) -> Vec<Feature> {
     if gaming_mon || proart { push(t("uniformity-compensation", "Uniformity Compensation", 0x0100, "Picture")); }
     if !dock { push(t("taskbar-detection", "Taskbar Detection", 0x0800, "OLED Care")); }
     for f in [t("boundary-detection", "Boundary Detection", 0x1000, "OLED Care"), t("outer-dimming", "Outer Dimming Control", 0x2000, "OLED Care"), t("global-dimming", "Global Dimming Control", 0x4000, "OLED Care")] { push(f); }
+    push(c("mute", "Mute", 0x8D, "System", MUTE));
+    if gaming_mon {
+        for f in [
+            t("power-indicator", "Power Indicator", 0x0001, "System").on_code(SYSTEM_SWITCHES),
+            t("power-key-lock", "Power Key Lock", 0x0002, "System").on_code(SYSTEM_SWITCHES).note("Stops the power button from turning the monitor off."),
+            t("key-lock", "Key Lock", 0x0004, "System").on_code(SYSTEM_SWITCHES).note("Locks the monitor's joystick and buttons. Turn it off here, or with the monitor's buttons."),
+            t("auto-input", "Auto Input Detection", 0x0010, "System").on_code(SYSTEM_SWITCHES),
+            s("osd-timeout", "OSD Timeout (seconds)", 0xE9, "OSD").packed(0x00FF).only(New),
+            s("osd-transparency", "OSD Transparency", 0xE9, "OSD").packed(0xFF00).only(New),
+        ] { push(f); }
+    }
     if !dock { push(i("mcu-firmware", "MCU Firmware", MCU_FIRMWARE, "Info")); }
     push(i("vcp-version", "ASUS VCP Table", VERSION, "Info"));
     push(i("firmware", "Firmware", FIRMWARE, "Info"));

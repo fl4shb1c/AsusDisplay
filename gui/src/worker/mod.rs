@@ -1,5 +1,6 @@
 //! Background worker thread owning DDC/CI monitor handles, cached HID peripherals, and automation loops.
 mod automation; mod monitor_ops; mod peripherals; pub mod protocol;
+#[cfg(test)] mod tests_picture_links;
 pub use protocol::*;
 
 use std::{collections::{BTreeMap, HashMap, HashSet, VecDeque}, sync::mpsc::{self, Receiver, RecvTimeoutError, Sender}, thread, time::{Duration, Instant}};

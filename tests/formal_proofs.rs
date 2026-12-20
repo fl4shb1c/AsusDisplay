@@ -199,8 +199,9 @@ fn p02_exhaustive_catalog_invariants_20_archetypes() {
                 );
             }
 
-            // 7. Every Toggle has single bit, code 0xFD, Table::New, and pairwise-disjoint bits.
-            let mut seen_bits = 0u16;
+            // 7. Every Toggle has a single bit, code 0xFD (OLED/gaming toggles) or 0xFC (ROG System Setup switches),
+            //    Table::New, and bits that are pairwise disjoint within each code.
+            let (mut seen_bits, mut seen_fc) = (0u16, 0u16);
             for f in feats.iter().filter(|f| f.kind == Kind::Toggle) {
                 assert!(
                     f.bit.is_power_of_two(),
@@ -208,8 +209,13 @@ fn p02_exhaustive_catalog_invariants_20_archetypes() {
                     f.key,
                     f.bit
                 );
-                assert_eq!(f.code, TOGGLES, "toggle '{}' must use 0xFD", f.key);
+                assert!(f.code == TOGGLES || f.code == 0xFC, "toggle '{}' must use 0xFD or 0xFC", f.key);
                 assert_eq!(f.table, Table::New, "toggle '{}' must be Table::New", f.key);
+                if f.code == 0xFC {
+                    assert_eq!(seen_fc & f.bit, 0, "0xFC switch '{}' bit 0x{:04X} collides in {model}", f.key, f.bit);
+                    seen_fc |= f.bit;
+                    continue;
+                }
                 assert_eq!(
                     seen_bits & f.bit,
                     0,
@@ -220,7 +226,7 @@ fn p02_exhaustive_catalog_invariants_20_archetypes() {
                 seen_bits |= f.bit;
             }
             if !new_table {
-                assert_eq!(seen_bits, 0, "Legacy table must not emit 0xFD toggles in {model}");
+                assert_eq!(seen_bits | seen_fc, 0, "Legacy table must not emit 0xFD/0xFC toggles in {model}");
             }
 
             // 8. VCP 0x79 must never appear twice (mcu-firmware vs dock side-view).
