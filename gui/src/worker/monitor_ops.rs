@@ -146,6 +146,13 @@ impl WorkerState {
                 self.reload_subset(index, &defs, &mut HashMap::new(), interrupt);
             }
             "reset" => { thread::sleep(Duration::from_millis(300)); self.load_monitor(index); }
+            "blue-light" => {
+                // Firmware lowers brightness / blue gain with the filter (see `Monitor::raw_set` shadow invalidation).
+                if let Some((rx, p)) = interrupt.as_mut() && check_interrupt(index, rx, p) { return; }
+                let Some(m) = self.monitors.get_mut(index) else { return };
+                let defs: Vec<_> = m.features(false).into_iter().filter(|x| matches!(x.key, "blue-light" | "brightness" | "blue")).collect();
+                self.reload_subset(index, &defs, &mut HashMap::new(), interrupt);
+            }
             _ if f.kind == Kind::Action || (f.kind == Kind::Continuous && !force_slider_reload) => {}
             _ if f.packed => {
                 let Some(m) = self.monitors.get_mut(index) else { return };
@@ -190,7 +197,10 @@ impl WorkerState {
         if self.mode_sync && is_syncable_picture_key(key) && self.monitors.len() > 1 {
             let model = self.monitors[index].model.clone();
             let sibs: Vec<_> = (0..self.monitors.len()).filter(|&i| i != index && self.monitors[i].model.eq_ignore_ascii_case(&model)).collect();
-            for sib in sibs { let _ = self.write_single(sib, key, input, force, None); }
+            for sib in sibs {
+                // The GUI only updates the active monitor's sliders optimistically, so re-read the sibling's value.
+                if self.write_single(sib, key, input, force, None) && let Some(f) = self.monitors.get_mut(sib).and_then(|m| m.feature(key)).filter(|f| f.kind == Kind::Continuous) { self.reload_feature(sib, &f); }
+            }
         }
     }
 
@@ -317,5 +327,75 @@ impl WorkerState {
                 }),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, sync::{Arc, Mutex}};
+    use asusdisplay::{Ddc, Edid, Monitor, Vcp};
+    use crate::state::GuiSettings;
+    use crate::worker::{WorkerState, protocol::{FeatureState, WorkerEvent}};
+
+    /// Fake DDC/CI bus. `side_effects` mimics firmware that changes other VCPs when one is written.
+    struct FakeDdc { values: Arc<Mutex<HashMap<u8, Vcp>>>, side_effects: Vec<(u8, u8, u16)> }
+    impl Ddc for FakeDdc {
+        fn get(&mut self, code: u8) -> asusdisplay::Result<Vcp> { self.values.lock().unwrap().get(&code).copied().ok_or_else(|| format!("0x{code:02X} unsupported")) }
+        fn set(&mut self, code: u8, value: u16) -> asusdisplay::Result<()> {
+            let mut v = self.values.lock().unwrap();
+            v.get_mut(&code).ok_or_else(|| format!("0x{code:02X} unsupported"))?.current = value;
+            for &(trigger, other, to) in &self.side_effects { if trigger == code && let Some(o) = v.get_mut(&other) { o.current = to; } }
+            Ok(())
+        }
+        fn capabilities(&mut self) -> asusdisplay::Result<String> { Ok("(prot(monitor)type(LCD)model(XG27ACDMS)vcp(10 12 1A DC(04 05) E6 EF))".into()) }
+    }
+
+    fn fake_monitor(id: &str, side_effects: Vec<(u8, u8, u16)>) -> Monitor {
+        let values = [(0x10, 50, 100), (0x12, 80, 100), (0x1A, 100, 100), (0xDC, 4, 10), (0xE6, 0, 4), (0xEF, 0xB1, 0x0217)]
+            .into_iter().map(|(c, current, max)| (c, Vcp { current, max })).collect();
+        let edid = Edid { manufacturer: "AUS".into(), name: Some("XG27ACDMS".into()), serial: None };
+        let mut m = Monitor::new(Box::new(FakeDdc { values: Arc::new(Mutex::new(values)), side_effects }), id.into(), None, Some(edid), None);
+        m.set_skip_sleeps(true);
+        m
+    }
+
+    fn worker(monitors: Vec<Monitor>) -> (WorkerState, async_channel::Receiver<WorkerEvent>) {
+        let (tx, rx) = async_channel::unbounded();
+        let mut st = WorkerState::new(&GuiSettings::default(), tx);
+        st.monitors = monitors;
+        (st, rx)
+    }
+
+    /// Every feature update the worker sent the GUI for `index`.
+    fn updates(rx: &async_channel::Receiver<WorkerEvent>, index: usize) -> Vec<FeatureState> {
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                WorkerEvent::FeatureUpdated { index: i, feature } if i == index => out.push(feature),
+                WorkerEvent::FeaturesUpdated { index: i, features } if i == index => out.extend(features),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn mode_sync_refreshes_sibling_sliders_in_the_gui() {
+        let (mut st, rx) = worker(vec![fake_monitor("a", vec![]), fake_monitor("b", vec![])]);
+        st.mode_sync = true;
+        st.write(0, "brightness", "30", false);
+        assert_eq!(st.monitors[1].get_vcp(0x10).unwrap().current, 30, "sibling monitor itself was written");
+        let sib = updates(&rx, 1);
+        assert!(sib.iter().any(|f| f.key == "brightness" && f.current == 30), "GUI never told the sibling's brightness is now 30");
+    }
+
+    #[test]
+    fn blue_light_write_refreshes_values_the_firmware_changed() {
+        // Many ASUS monitors drop brightness / blue gain when Blue Light Filter is raised.
+        let (mut st, rx) = worker(vec![fake_monitor("a", vec![(0xE6, 0x10, 20), (0xE6, 0x1A, 60)])]);
+        st.write(0, "blue-light", "4", false);
+        let got = updates(&rx, 0);
+        assert!(got.iter().any(|f| f.key == "brightness" && f.current == 20), "brightness slider left stale after Blue Light change");
+        assert!(got.iter().any(|f| f.key == "blue" && f.current == 60), "blue gain slider left stale after Blue Light change");
     }
 }
